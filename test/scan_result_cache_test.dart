@@ -109,11 +109,11 @@ void main() {
     });
 
     test('frameTimeMs round-trips through JSON', () {
-      final r = ScanResult.fromMap({
+      final r = ScanResult.fromMap(const {
         'localId': 'v',
         'mediaType': 'video',
         'status': 'completed',
-        'labels': const [],
+        'labels': [],
         'frameTimeMs': 4200,
       });
       expect(ScanResult.fromJson(r.toJson()).frameTimeMs, 4200);
