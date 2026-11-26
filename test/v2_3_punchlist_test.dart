@@ -52,7 +52,10 @@ class _RouterPlatform extends NsfwPlatformInterface
 
   @override
   Future<Map<dynamic, dynamic>> scanFilePath(String filePath,
-      {String? modelId, Map<String, double>? roi}) async {
+      {String? modelId,
+      Map<String, double>? roi,
+      int? maxVideoFrames,
+      double? videoFrameInterval}) async {
     scannedFilePaths.add(filePath);
     return _completed('file://$filePath', 'image');
   }

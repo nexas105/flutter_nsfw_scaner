@@ -31,6 +31,10 @@ class File {
   }
 }
 
+/// No file metadata in the browser — blob URLs are already unique per
+/// content, so the URL alone is the cache key.
+Future<String?> fileFingerprint(String path) async => null;
+
 /// Web stand-in for `dart:io`'s `HttpException`, thrown by [httpGetBytes] on a
 /// non-2xx response so `scanUrl` surfaces failures uniformly across platforms.
 class HttpException implements Exception {

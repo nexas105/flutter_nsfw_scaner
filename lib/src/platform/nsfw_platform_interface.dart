@@ -202,11 +202,16 @@ abstract class NsfwPlatformInterface extends PlatformInterface {
       throw UnimplementedError(
           'pickMedia is not implemented by this platform');
 
-  /// Scan an image file from path. Default throws. [roi] is a normalised
-  /// `{x, y, width, height}` map in `[0, 1]`; native implementations that
-  /// don't support cropping should ignore the key.
+  /// Scan an image or video file from path. Default throws. [roi] is a
+  /// normalised `{x, y, width, height}` map in `[0, 1]`; native
+  /// implementations that don't support cropping should ignore the key.
+  /// [maxVideoFrames] / [videoFrameInterval] tune frame sampling when the
+  /// file is a video; image-only platforms ignore them.
   Future<Map<dynamic, dynamic>> scanFilePath(String filePath,
-          {String? modelId, Map<String, double>? roi}) =>
+          {String? modelId,
+          Map<String, double>? roi,
+          int? maxVideoFrames,
+          double? videoFrameInterval}) =>
       throw UnimplementedError(
           'scanFilePath is not implemented by this platform');
 

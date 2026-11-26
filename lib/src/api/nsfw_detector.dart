@@ -23,6 +23,7 @@ import 'picked_media.dart';
 import 'scan_configuration.dart';
 import 'scan_region.dart';
 import 'scan_result.dart';
+import 'scan_result_cache.dart';
 import 'scan_session.dart';
 import 'telemetry_event.dart';
 import 'camera_configuration.dart';
@@ -67,6 +68,67 @@ class NsfwDetector {
   double _defaultThreshold = 0.7;
 
   PerceptualCache? _perceptualCache;
+  ScanResultCache? _resultCache;
+
+  /// Active one-shot result cache, `null` when caching is off (default).
+  ScanResultCache? get resultCache => _resultCache;
+
+  /// Turns on result caching for `scanFile` / `scanBytes` / `scanUrl`.
+  /// Pass [SharedPreferencesScanResultCache] to keep results across
+  /// restarts, `null` to switch caching off again.
+  void useResultCache(ScanResultCache? cache) => _resultCache = cache;
+
+  /// Cached result for a caller-supplied [cacheKey] without scanning —
+  /// check this before downloading remote media you already scanned.
+  /// `null` when there is no cache or no entry.
+  Future<ScanResult?> cachedScan(
+    String cacheKey, {
+    String? modelId,
+    double? confidenceThreshold,
+  }) async {
+    final cache = _resultCache;
+    if (cache == null) return null;
+    final hit = await cache.get(cacheKey, modelId ?? ModelIds.openNsfw2);
+    if (hit == null) return null;
+    return _fromCache(hit, await _resolveThreshold(confidenceThreshold));
+  }
+
+  /// Re-applies the caller's threshold (stored results keep their raw
+  /// labels) and the current moderator decision.
+  ScanResult _fromCache(ScanResult hit, double threshold) {
+    var r = ScanResult.fromMap(
+      {...hit.toMap(), 'fromCache': true},
+      confidenceThreshold: threshold,
+    );
+    final decision = lookupDecision(r.item.localIdentifier);
+    if (decision != null) r = r.withUserDecision(decision);
+    return r;
+  }
+
+  /// Runs [scan] through the result cache under [key] (no-op without one
+  /// or when [key] yields null). Only completed results are stored —
+  /// failures retry next time.
+  Future<ScanResult> _cached(
+    Future<String?> Function() key,
+    String? modelId,
+    double? confidenceThreshold,
+    Future<ScanResult> Function() scan,
+  ) async {
+    final cache = _resultCache;
+    if (cache == null) return scan();
+    final k = await key();
+    if (k == null) return scan();
+    final model = modelId ?? ModelIds.openNsfw2;
+    final hit = await cache.get(k, model);
+    if (hit != null) {
+      return _fromCache(hit, await _resolveThreshold(confidenceThreshold));
+    }
+    final result = await scan();
+    if (result.status == ScanStatus.completed) {
+      await cache.put(k, model, result);
+    }
+    return result;
+  }
   CropResistantCache? _cropResistantCache;
 
   /// Optional sink for structured telemetry events. Assign once at app
@@ -849,23 +911,58 @@ class NsfwDetector {
     );
   }
 
-  /// Scans an image from a local file path.
+  /// Scans an image or video from a local file path.
   ///
-  /// The image is classified by the platform implementation. The returned
-  /// [ScanResult] contains probabilistic labels sorted by NSFW priority and
-  /// confidence. [region] restricts the scan to a normalised sub-rectangle.
+  /// Videos (mp4, mov, …) are detected natively: frames are sampled per
+  /// [configuration] (`maxVideoFrames`, `videoFrameInterval`), each frame is
+  /// classified — or run through the detector for detector models — and the
+  /// frames are aggregated into one [ScanResult]. For detector runs the
+  /// boxes of the strongest frame are reported and
+  /// [ScanResult.frameTimeMs] says which frame that was.
+  ///
+  /// [configuration] also supplies `modelId` / `confidenceThreshold` when the
+  /// explicit parameters are omitted. [region] restricts the scan to a
+  /// normalised sub-rectangle. With a [resultCache] installed, the result is
+  /// cached under [cacheKey] or, by default, path + size + mtime.
   Future<ScanResult> scanFile(
     String filePath, {
     String? modelId,
     double? confidenceThreshold,
     ScanRegion? region,
-  }) async {
+    ScanConfiguration? configuration,
+    String? cacheKey,
+  }) {
+    final model = modelId ?? configuration?.modelId;
+    final threshold =
+        confidenceThreshold ?? configuration?.confidenceThreshold;
+    return _cached(
+      () async => cacheKey ?? _fileKey(filePath),
+      model,
+      threshold,
+      () => _scanFileUncached(filePath, model, threshold, region, configuration),
+    );
+  }
+
+  static Future<String?> _fileKey(String path) async {
+    final fp = await fileFingerprint(path);
+    return 'file:$path${fp == null ? '' : ':$fp'}';
+  }
+
+  Future<ScanResult> _scanFileUncached(
+    String filePath,
+    String? modelId,
+    double? confidenceThreshold,
+    ScanRegion? region,
+    ScanConfiguration? configuration,
+  ) async {
     final t = await _resolveThreshold(confidenceThreshold);
     final stopwatch = Stopwatch()..start();
     final map = await _platform.scanFilePath(
       filePath,
       modelId: modelId,
       roi: region?.toJson(),
+      maxVideoFrames: configuration?.maxVideoFrames,
+      videoFrameInterval: configuration?.videoFrameInterval,
     );
     stopwatch.stop();
     var result = ScanResult.fromMap(map, confidenceThreshold: t);
@@ -906,18 +1003,31 @@ class NsfwDetector {
   /// Use this for images already loaded by your app. Keep byte buffers small
   /// enough for the target devices. [region] restricts the scan to a
   /// normalised sub-rectangle.
+  ///
+  /// With a [resultCache] installed, the result is cached under [cacheKey]
+  /// or, by default, a hash of [bytes] (region scans are never auto-keyed).
   Future<ScanResult> scanBytes(
     Uint8List bytes, {
     String? modelId,
     double? confidenceThreshold,
     ScanRegion? region,
+    String? cacheKey,
   }) =>
-      _scanBytesInternal(
-        bytes,
-        modelId: modelId,
-        confidenceThreshold: confidenceThreshold,
-        region: region,
-        telemetrySource: 'bytes',
+      _cached(
+        () async =>
+            cacheKey ??
+            (region == null
+                ? 'bytes:${ScanResultCache.hashBytes(bytes)}'
+                : null),
+        modelId,
+        confidenceThreshold,
+        () => _scanBytesInternal(
+          bytes,
+          modelId: modelId,
+          confidenceThreshold: confidenceThreshold,
+          region: region,
+          telemetrySource: 'bytes',
+        ),
       );
 
   Future<ScanResult> _scanBytesInternal(
@@ -1013,6 +1123,7 @@ class NsfwDetector {
     double? confidenceThreshold,
     ScanRegion? region,
     int maxBytes = 32 * 1024 * 1024,
+    String? cacheKey,
   }) async {
     if (url.scheme != 'http' && url.scheme != 'https') {
       throw ArgumentError.value(
@@ -1021,18 +1132,24 @@ class NsfwDetector {
         'only http and https schemes are supported',
       );
     }
-    final bytes = await httpGetBytes(
-      url,
-      headers: headers,
-      timeout: timeout,
-      maxBytes: maxBytes,
-    );
-    return _scanBytesInternal(
-      bytes,
-      modelId: modelId,
-      confidenceThreshold: confidenceThreshold,
-      region: region,
-      telemetrySource: 'url',
+    // Checked before the download, so a cached URL costs no traffic.
+    // Signed/expiring URLs change per request — pass a stable [cacheKey].
+    return _cached(
+      () async => cacheKey ?? (region == null ? 'url:$url' : null),
+      modelId,
+      confidenceThreshold,
+      () async => _scanBytesInternal(
+        await httpGetBytes(
+          url,
+          headers: headers,
+          timeout: timeout,
+          maxBytes: maxBytes,
+        ),
+        modelId: modelId,
+        confidenceThreshold: confidenceThreshold,
+        region: region,
+        telemetrySource: 'url',
+      ),
     );
   }
 

@@ -14,6 +14,7 @@ export 'src/api/nsfw_label.dart';
 export 'src/api/nsfw_safety_profile.dart';
 export 'src/api/media_item.dart';
 export 'src/api/scan_result.dart';
+export 'src/api/scan_result_cache.dart';
 export 'src/api/scan_result_extensions.dart';
 export 'src/api/scan_progress.dart';
 export 'src/api/scan_configuration.dart';

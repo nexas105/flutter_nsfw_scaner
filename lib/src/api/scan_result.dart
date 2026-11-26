@@ -84,6 +84,11 @@ class ScanResult {
   /// raw classifier output.
   final ScanDecision? userDecision;
 
+  /// For videos scanned via `scanFile`: position (ms) of the sampled frame
+  /// that [detections] belong to — the frame that drove the verdict. Lets
+  /// callers render the boxes on the right frame. `null` for images.
+  final int? frameTimeMs;
+
   const ScanResult({
     required this.item,
     required this.status,
@@ -95,6 +100,7 @@ class ScanResult {
     this.detections,
     this.thresholdsByCategory,
     this.userDecision,
+    this.frameTimeMs,
   });
 
   /// Highest-priority category reported for this item.
@@ -275,6 +281,7 @@ class ScanResult {
         detections: detections,
         thresholdsByCategory: thresholdsByCategory,
         userDecision: userDecision,
+        frameTimeMs: frameTimeMs,
       );
 
   /// Returns a copy with a moderator override attached. Pass `null` (or
@@ -291,6 +298,7 @@ class ScanResult {
         thresholdsByCategory: thresholdsByCategory,
         userDecision:
             decision == ScanDecision.reset ? null : decision,
+        frameTimeMs: frameTimeMs,
       );
 
   /// Parses a method-channel result emitted by the native scanner.
@@ -341,6 +349,7 @@ class ScanResult {
           _thresholdsFromMap(map['thresholdsByCategory']),
       userDecision: userDecision ??
           ScanDecision.fromWire(map['userDecision'] as String?),
+      frameTimeMs: (map['frameTimeMs'] as num?)?.toInt(),
     );
   }
 
@@ -387,6 +396,7 @@ class ScanResult {
         if (_thresholdsToMap(thresholdsByCategory) != null)
           'thresholdsByCategory': _thresholdsToMap(thresholdsByCategory),
         if (userDecision != null) 'userDecision': userDecision!.wireValue,
+        if (frameTimeMs != null) 'frameTimeMs': frameTimeMs,
       };
 
   /// Public JSON-safe serialisation suitable for `jsonEncode` /

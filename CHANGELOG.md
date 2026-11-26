@@ -1,3 +1,27 @@
+## 2.9.0
+
+### Added
+
+- **`scanFile` scans videos** (mp4, mov, m4v, 3gp, mkv, webm, …) on iOS and
+  Android. Frames are sampled per the new `configuration:` parameter
+  (`maxVideoFrames`, `videoFrameInterval` — as the README already showed),
+  each frame is classified and aggregated with `VideoResultAggregator`.
+  Previously iOS failed with `frameSamplingFailed` (the file went to
+  `CGImageSource`) and Android decoded only a still.
+- **Detector models on video** (`ModelDescriptor.nudenet`): every frame runs
+  the detector; `detections` are the boxes of the strongest frame (most
+  exposed boxes, then highest confidence) and the new
+  **`ScanResult.frameTimeMs`** says which frame that was, so the boxes can be
+  drawn on the right frame.
+- **Persistent result cache for one-shot scans.**
+  `NsfwDetector.useResultCache(SharedPreferencesScanResultCache())` (or
+  `InMemoryScanResultCache`) makes `scanFile` / `scanBytes` / `scanUrl`
+  return stored results (`fromCache: true`) for content they already
+  scanned. Keys: path + size + mtime for files, FNV-1a hash for bytes, the
+  URL for `scanUrl` — or your own `cacheKey:`. `cachedScan(cacheKey)` looks a
+  result up without scanning, e.g. before downloading remote media. Off by
+  default; library scans keep using the native `ScanCache`.
+
 ## 2.8.3
 
 ### Added

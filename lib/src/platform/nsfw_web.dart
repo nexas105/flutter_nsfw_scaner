@@ -174,6 +174,8 @@ class NsfwDetectWeb extends NsfwPlatformInterface {
     String filePath, {
     String? modelId,
     Map<String, double>? roi,
+    int? maxVideoFrames, // image-only on web
+    double? videoFrameInterval,
   }) async {
     final response = await web.window.fetch(filePath.toJS).toDart;
     if (!response.ok) {

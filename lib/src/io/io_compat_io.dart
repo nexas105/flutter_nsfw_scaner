@@ -9,6 +9,18 @@ import 'package:flutter/painting.dart';
 
 export 'dart:io' show File, HttpException;
 
+/// Size + modification time of the file at [path], used as a cache
+/// fingerprint so an edited file is rescanned. `null` when it can't be read.
+Future<String?> fileFingerprint(String path) async {
+  try {
+    final stat = await io.File(path).stat();
+    if (stat.type == io.FileSystemEntityType.notFound) return null;
+    return '${stat.size}:${stat.modified.millisecondsSinceEpoch}';
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Fetches [url] and returns the response body. Throws [io.HttpException] on a
 /// non-2xx status, [StateError] when the body exceeds [maxBytes], and
 /// `TimeoutException` when [timeout] elapses.

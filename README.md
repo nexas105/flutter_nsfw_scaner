@@ -162,6 +162,26 @@ await for (final r in session.results) {
 
 `pickMedia` returns the picked items without scanning — the other half of the same API.
 
+### Don't scan the same content twice
+
+```dart
+// Once at startup — results survive restarts.
+NsfwDetector.instance.useResultCache(SharedPreferencesScanResultCache());
+
+await NsfwDetector.instance.scanFile(path);       // runs inference
+await NsfwDetector.instance.scanFile(path);       // fromCache: true
+
+// Remote media: key by your own id and check before downloading.
+final hit = await NsfwDetector.instance.cachedScan(media.id);
+final r = hit ?? await NsfwDetector.instance.scanBytes(
+  await download(media),
+  cacheKey: media.id,
+);
+```
+
+Files are keyed by path + size + modification time (edits rescan), bytes by
+content hash, URLs by the URL. Signed/expiring URLs need a stable `cacheKey`.
+
 ### Scan a URL before showing it
 
 ```dart
@@ -186,7 +206,12 @@ final result = await NsfwDetector.instance.scanFile(
 );
 ```
 
-The same call works for `.mov`, `.gif`, `.apng`, and `.webp`. The plugin samples frames automatically and aggregates them into one `ScanResult`.
+The same call works for `.mov`, `.gif`, `.apng`, and `.webp`.
+
+With a detector model (`modelId: ModelDescriptor.nudenet`) every sampled
+frame runs the detector; `result.detections` holds the boxes of the strongest
+frame and `result.frameTimeMs` its position, so you can render that frame
+(e.g. with a video-thumbnail package) and draw the boxes on it. The plugin samples frames automatically and aggregates them into one `ScanResult`.
 
 ### Whole-library scan with progress
 

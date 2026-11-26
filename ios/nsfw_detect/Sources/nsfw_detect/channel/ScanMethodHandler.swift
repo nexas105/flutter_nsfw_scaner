@@ -583,10 +583,16 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
             let detConf = Float(args?["detectionConfidenceThreshold"] as? Double ?? 0.25)
             let iouThr  = Float(args?["iouThreshold"] as? Double ?? 0.45)
             let region  = RoiCropper.Region.from(map: args?["roi"] as? [String: Any])
+            // Video sampling knobs (ignored for images); defaults mirror
+            // ScanConfiguration(from:).
+            var videoArgs: [String: Any] = [:]
+            if let n = args?["maxVideoFrames"] as? Int { videoArgs["maxVideoFrames"] = n }
+            if let i = args?["videoFrameInterval"] as? Double { videoArgs["videoFrameInterval"] = i }
+            let videoConfig = ScanConfiguration(from: videoArgs)
             Task(priority: .utility) { [weak self] in
                 guard let self = self else { return }
                 do {
-                    let map = try await self.classifyFromFile(filePath: filePath, modelId: modelId, detectionConfidence: detConf, iouThreshold: iouThr, region: region)
+                    let map = try await self.classifyFromFile(filePath: filePath, modelId: modelId, detectionConfidence: detConf, iouThreshold: iouThr, region: region, videoConfig: videoConfig)
                     DispatchQueue.main.async { result(map) }
                 } catch {
                     let message = error.localizedDescription
@@ -1400,10 +1406,25 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
 
     // MARK: - File / bytes classification helpers
 
-    private func classifyFromFile(filePath: String, modelId: String?, detectionConfidence: Float, iouThreshold: Float, region: RoiCropper.Region? = nil) async throws -> [String: Any] {
+    private func classifyFromFile(filePath: String, modelId: String?, detectionConfidence: Float, iouThreshold: Float, region: RoiCropper.Region? = nil, videoConfig: ScanConfiguration = ScanConfiguration(from: [:])) async throws -> [String: Any] {
         let id = modelId ?? ModelIds.openNsfw2
         let inputSize = modelRegistry.descriptor(for: id)?.metadata["inputSize"] as? Int ?? 224
         let url = URL(fileURLWithPath: filePath)
+
+        // Video containers (mp4 / mov / …): CGImageSource can't open them,
+        // so sample frames with AVAssetImageGenerator and aggregate — the
+        // same strategy the library scan uses for PHAsset videos.
+        if Self.isVideoFile(url) {
+            return try await classifyVideoFile(
+                url: url,
+                identifier: filePath,
+                modelId: id,
+                detectionConfidence: detectionConfidence,
+                iouThreshold: iouThreshold,
+                region: region,
+                config: videoConfig
+            )
+        }
 
         // Issue #53 — animated GIF / WebP / APNG / animated HEIC.
         // Sample multiple frames and aggregate so the result reflects the
@@ -1442,6 +1463,101 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
         }
         let cgImage = try makeCGImage(from: source, maxPixelSize: inputSize)
         let map = try await classifyCGImage(cgImage, identifier: filePath, modelId: modelId, detectionConfidence: detectionConfidence, iouThreshold: iouThreshold, region: region)
+        return map
+    }
+
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv", "webm"]
+
+    static func isVideoFile(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if videoExtensions.contains(ext) { return true }
+        if let type = UTType(filenameExtension: ext) {
+            return type.conforms(to: .movie) || type.conforms(to: .video)
+        }
+        return false
+    }
+
+    /// One-shot video scan. Classifier models: per-frame labels through
+    /// `VideoResultAggregator`. Detector models: detector on every frame,
+    /// labels aggregated, boxes reported from the frame with the most
+    /// exposed (nudity / explicitNudity) hits — `frameTimeMs` names it.
+    private func classifyVideoFile(
+        url: URL,
+        identifier: String,
+        modelId: String,
+        detectionConfidence: Float,
+        iouThreshold: Float,
+        region: RoiCropper.Region?,
+        config: ScanConfiguration
+    ) async throws -> [String: Any] {
+        let isDetector = modelRegistry.kind(for: modelId) == .detector
+        var detector: MLDetectorEngine? = nil
+        var classifier: MLEngine? = nil
+        if isDetector {
+            detector = try await modelRegistry.detectorEngine(for: modelId)
+        } else {
+            classifier = try await modelRegistry.engine(for: modelId)
+        }
+        let inputSize = (detector?.descriptor.metadata["inputSize"] as? Int)
+            ?? (classifier?.descriptor.metadata["inputSize"] as? Int)
+            ?? (isDetector ? 640 : 224)
+
+        let frames = try await VideoFrameSampler(enablePerceptualDedupe: true, region: region)
+            .sample(url: url, config: config, inputSize: inputSize)
+        guard !frames.isEmpty else { throw ScanError.frameSamplingFailed }
+
+        var perFrame: [NsfwClassification] = []
+        var bestBoxes: [BodyPartDetectionNative] = []
+        var bestTime: Double? = nil
+        if let det = detector {
+            det.setMinConfidence(detectionConfidence)
+            var boxesPerFrame: [[BodyPartDetectionNative]] = []
+            for frame in frames {
+                let boxes = try await det.detect(pixelBuffer: frame.buffer)
+                boxesPerFrame.append(boxes)
+                perFrame.append(NsfwClassification.fromDetections(boxes))
+            }
+            // Strongest frame: most exposed boxes, then highest confidence.
+            // Without any exposed hit, the middle frame stands in.
+            func score(_ boxes: [BodyPartDetectionNative]) -> (Int, Float) {
+                let exposed = boxes.filter {
+                    $0.aggregatedCategory == "nudity" || $0.aggregatedCategory == "explicitNudity"
+                }
+                return (exposed.count, exposed.map(\.confidence).max() ?? 0)
+            }
+            var best = frames.count / 2
+            for i in boxesPerFrame.indices {
+                let (c, conf) = score(boxesPerFrame[i])
+                let (bc, bconf) = score(boxesPerFrame[best])
+                if c > bc || (c == bc && c > 0 && conf > bconf) { best = i }
+            }
+            bestBoxes = boxesPerFrame[best]
+            bestTime = frames[best].time
+        } else if let engine = classifier {
+            engine.configure(detectionConfidence: detectionConfidence, iou: iouThreshold)
+            for frame in frames {
+                perFrame.append(try await engine.classify(pixelBuffer: frame.buffer))
+            }
+        }
+
+        let aggregated = perFrame.count == 1 ? perFrame[0] : VideoResultAggregator().aggregate(perFrame)
+        var map: [String: Any] = [
+            ChannelConstants.EventKey.localId:   identifier,
+            ChannelConstants.EventKey.mediaType: "video",
+            ChannelConstants.EventKey.status:    "completed",
+            ChannelConstants.EventKey.scannedAt: Int64(Date().timeIntervalSince1970 * 1000),
+            ChannelConstants.EventKey.labels:    aggregated.labels.map { [
+                ChannelConstants.EventKey.category:   $0.category,
+                ChannelConstants.EventKey.confidence: Double($0.confidence),
+            ] as [String: Any] },
+            "frameCount": frames.count,
+        ]
+        if isDetector {
+            if !bestBoxes.isEmpty {
+                map[ChannelConstants.EventKey.detections] = bestBoxes.map { $0.toDictionary() }
+            }
+            if let t = bestTime { map["frameTimeMs"] = Int(t * 1000) }
+        }
         return map
     }
 

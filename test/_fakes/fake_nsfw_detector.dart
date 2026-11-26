@@ -253,11 +253,16 @@ class FakeNsfwPlatform extends NsfwPlatformInterface
 
   @override
   Future<Map<dynamic, dynamic>> scanFilePath(String filePath,
-      {String? modelId, Map<String, double>? roi}) async {
+      {String? modelId,
+      Map<String, double>? roi,
+      int? maxVideoFrames,
+      double? videoFrameInterval}) async {
     calls.add(FakeNsfwCall('scanFilePath', {
       'filePath': filePath,
       'modelId': modelId,
       'roi': roi,
+      'maxVideoFrames': maxVideoFrames,
+      'videoFrameInterval': videoFrameInterval,
     }));
     return _resultFor(filePath).toMap();
   }

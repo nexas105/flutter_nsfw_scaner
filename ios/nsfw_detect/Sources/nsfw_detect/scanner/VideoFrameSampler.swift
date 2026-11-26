@@ -40,6 +40,19 @@ final class VideoFrameSampler {
         guard !times.isEmpty else { return [] }
 
         return try await extractFrames(from: avAsset, at: times, inputSize: inputSize)
+            .map { $0.buffer }
+    }
+
+    /// File-URL variant for the one-shot `scanFile` API. Returns each frame
+    /// with its presentation time (seconds) so callers can report which
+    /// frame a detection came from.
+    func sample(url: URL, config: ScanConfiguration, inputSize: Int = 224) async throws -> [(time: Double, buffer: CVPixelBuffer)] {
+        let avAsset = AVURLAsset(url: url)
+        let duration = try await avAsset.load(.duration).seconds
+        guard duration > 0 else { return [] }
+        let times = computeSampleTimes(duration: duration, config: config)
+        guard !times.isEmpty else { return [] }
+        return try await extractFrames(from: avAsset, at: times, inputSize: inputSize)
     }
 
     // MARK: - Private
@@ -110,7 +123,7 @@ final class VideoFrameSampler {
         }
     }
 
-    private func extractFrames(from avAsset: AVAsset, at times: [NSValue], inputSize: Int) async throws -> [CVPixelBuffer] {
+    private func extractFrames(from avAsset: AVAsset, at times: [NSValue], inputSize: Int) async throws -> [(time: Double, buffer: CVPixelBuffer)] {
         // generateCGImagesAsynchronously never invokes the callback for an
         // empty input — would leak the continuation (H5). The public
         // `sample(asset:)` already guards this, but `extractFrames` is
@@ -184,7 +197,7 @@ final class VideoFrameSampler {
                 // compared — otherwise dedupe would compare non-adjacent
                 // frames and drop/keep them inconsistently.
                 let ordered = collected.sorted { $0.time < $1.time }
-                var output: [CVPixelBuffer] = []
+                var output: [(time: Double, buffer: CVPixelBuffer)] = []
                 var skipped = 0
                 if dedupeEnabled {
                     var lastHash: UInt64? = nil
@@ -197,10 +210,10 @@ final class VideoFrameSampler {
                             }
                             lastHash = hash
                         }
-                        output.append(frame.buffer)
+                        output.append(frame)
                     }
                 } else {
-                    output = ordered.map { $0.buffer }
+                    output = ordered
                 }
 
                 if output.isEmpty && failedCount == total {

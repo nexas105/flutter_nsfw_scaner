@@ -120,13 +120,19 @@ class NsfwMethodChannel extends NsfwPlatformInterface {
 
   @override
   Future<Map<dynamic, dynamic>> scanFilePath(String filePath,
-      {String? modelId, Map<String, double>? roi}) async {
+      {String? modelId,
+      Map<String, double>? roi,
+      int? maxVideoFrames,
+      double? videoFrameInterval}) async {
     final result = await _methodChannel.invokeMapMethod<dynamic, dynamic>(
       'scanFile',
       {
         'filePath': filePath,
         if (modelId != null) 'modelId': modelId,
         if (roi != null) 'roi': roi,
+        if (maxVideoFrames != null) 'maxVideoFrames': maxVideoFrames,
+        if (videoFrameInterval != null)
+          'videoFrameInterval': videoFrameInterval,
       },
     );
     return result ?? {};

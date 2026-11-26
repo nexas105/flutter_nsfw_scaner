@@ -377,8 +377,24 @@ class ScanMethodHandler(
                 val modelId = (args["modelId"] as? String) ?: ModelIds.OPEN_NSFW_2
                 // #21 — accept optional normalised ROI ({x, y, width, height}, 0..1).
                 val roi = ScanConfiguration.parseRoi(args["roi"])
+                val maxVideoFrames = (args["maxVideoFrames"] as? Number)?.toInt() ?: 8
+                val videoFrameInterval = (args["videoFrameInterval"] as? Number)?.toDouble() ?: 2.0
                 ioScope.launch {
                     try {
+                        // Video containers: sample frames + aggregate, same
+                        // strategy as the library scan for MediaStore videos.
+                        if (isVideoFile(filePath)) {
+                            val map = scanVideoFile(filePath, modelId, roi, maxVideoFrames, videoFrameInterval)
+                            withContext(Dispatchers.Main) {
+                                if (map == null) {
+                                    result.error("SCAN_FAILED", "Could not decode video frames: $filePath", null)
+                                } else {
+                                    result.success(map)
+                                }
+                            }
+                            return@launch
+                        }
+
                         // Detector-kind models: detect on a single image,
                         // build the detector result map. Animated assets
                         // currently fall through to the classifier path —
@@ -1282,6 +1298,117 @@ class ScanMethodHandler(
 
         pending.success(items)
         return true
+    }
+
+    private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv", "webm")
+
+    private fun isVideoFile(path: String): Boolean {
+        val ext = path.substringAfterLast('.', "").lowercase()
+        if (ext in VIDEO_EXTENSIONS) return true
+        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        return mime?.startsWith("video/") == true
+    }
+
+    /** Sample times (ms) — evenly spread, at most [maxFrames], at least
+     *  [intervalSec] apart for long clips. Mirrors iOS VideoFrameSampler. */
+    private fun videoSampleTimesMs(durationMs: Long, maxFrames: Int, intervalSec: Double): List<Long> {
+        if (durationMs <= 0) return listOf(0L)
+        val n = maxOf(1, maxFrames)
+        val stepMs = maxOf((intervalSec * 1000).toLong(), durationMs / (n + 1))
+        val times = ArrayList<Long>(n)
+        var t = minOf(1000L, durationMs / 20)
+        while (t < durationMs && times.size < n) {
+            times.add(t)
+            t += stepMs
+        }
+        return times
+    }
+
+    /**
+     * One-shot video scan. Classifier models: per-frame labels through
+     * [VideoResultAggregator]. Detector models: detector on every frame,
+     * labels aggregated, boxes reported from the frame with the most
+     * exposed (nudity / explicitNudity) hits; `frameTimeMs` names it.
+     * Returns null when no frame could be decoded.
+     */
+    private suspend fun scanVideoFile(
+        filePath: String,
+        modelId: String,
+        roi: ScanConfiguration.NormalizedRect?,
+        maxFrames: Int,
+        intervalSec: Double,
+    ): Map<String, Any?>? {
+        val isDetector = modelRegistry.kind(modelId) == com.example.nsfw_detect_ios.ml.ModelKind.DETECTOR
+        val det = if (isDetector) modelRegistry.detectorEngine(modelId) else null
+        val engine = if (isDetector) null else modelRegistry.engine(modelId)
+        val targetSize = ((det?.descriptor ?: engine?.descriptor)?.metadata?.get("inputSize") as? Number)?.toInt()
+            ?: if (isDetector) 640 else 224
+
+        val retriever = android.media.MediaMetadataRetriever()
+        val perFrameLabels = ArrayList<List<com.example.nsfw_detect_ios.ml.NsfwLabel>>()
+        val perFrameBoxes = ArrayList<List<com.example.nsfw_detect_ios.ml.BodyPartDetection>>()
+        val frameTimes = ArrayList<Long>()
+        try {
+            retriever.setDataSource(filePath)
+            val durationMs = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+            )?.toLongOrNull() ?: 0L
+            for (tMs in videoSampleTimesMs(durationMs, maxFrames, intervalSec)) {
+                val raw = try {
+                    retriever.getFrameAtTime(tMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } catch (_: Throwable) { null } ?: continue
+                val scaled = if (raw.width > targetSize * 2 || raw.height > targetSize * 2) {
+                    val ratio = maxOf(raw.width, raw.height).toFloat() / targetSize
+                    val s = Bitmap.createScaledBitmap(
+                        raw,
+                        (raw.width / ratio).toInt().coerceAtLeast(1),
+                        (raw.height / ratio).toInt().coerceAtLeast(1),
+                        true,
+                    )
+                    if (s !== raw) BitmapPipeline.recycleQuietly(raw)
+                    s
+                } else raw
+                val frame = applyRoiQuietly(scaled, roi)
+                try {
+                    if (det != null) {
+                        val boxes = det.detect(frame)
+                        perFrameBoxes.add(boxes)
+                        perFrameLabels.add(detectorLabels(boxes))
+                    } else {
+                        perFrameLabels.add(engine!!.classify(frame))
+                    }
+                    frameTimes.add(tMs)
+                } finally {
+                    if (frame !== scaled) BitmapPipeline.recycleQuietly(frame)
+                    BitmapPipeline.recycleQuietly(scaled)
+                }
+            }
+        } finally {
+            try { retriever.release() } catch (_: Throwable) {}
+        }
+        if (perFrameLabels.isEmpty()) return null
+
+        val labels = if (perFrameLabels.size == 1) perFrameLabels[0]
+            else VideoResultAggregator.aggregate(perFrameLabels)
+        val map = buildScanResultMap(filePath, "video", labels).toMutableMap()
+        map["frameCount"] = perFrameLabels.size
+        if (det != null) {
+            fun score(boxes: List<com.example.nsfw_detect_ios.ml.BodyPartDetection>): Pair<Int, Float> {
+                val exposed = boxes.filter { it.aggregatedCategory == "nudity" || it.aggregatedCategory == "explicitNudity" }
+                return exposed.size to (exposed.maxOfOrNull { it.confidence } ?: 0f)
+            }
+            var best = perFrameBoxes.size / 2
+            for (i in perFrameBoxes.indices) {
+                val (c, conf) = score(perFrameBoxes[i])
+                val (bc, bconf) = score(perFrameBoxes[best])
+                if (c > bc || (c == bc && c > 0 && conf > bconf)) best = i
+            }
+            if (perFrameBoxes[best].isNotEmpty()) {
+                map[ChannelConstants.EventKey.DETECTIONS] = perFrameBoxes[best].map { it.toMap() }
+            }
+            map["frameTimeMs"] = frameTimes[best]
+        }
+        return map
     }
 
     private fun buildScanResultMap(localId: String, mediaType: String, labels: List<com.example.nsfw_detect_ios.ml.NsfwLabel>): Map<String, Any?> = mapOf(
