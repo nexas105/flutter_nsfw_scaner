@@ -1,3 +1,26 @@
+## 2.9.1
+
+### Fixed
+
+- **iOS: loaded CoreML models no longer stay in RAM forever.** `ModelRegistry`
+  lets go of its engines 60 s after the last access and on
+  `didReceiveMemoryWarningNotification`. It never calls `unload()` on them, so
+  a running scan keeps its engine; the engine is freed once the scan drops it
+  and is reused (no second copy) if requested again before that.
+- **`SharedPreferencesScanResultCache` scales to full-library scans.** Was one
+  JSON blob in `UserDefaults`, re-encoded on the UI isolate on every `put`
+  (O(n²) over a scan) and loaded with the defaults at every app launch. Now a
+  bounded LRU (new optional `capacity:`, default 5000) stored in
+  `<app support>/nsfw_detect/<storageKey>.cache`, read on first use, written
+  at most once per second; entries stay pre-encoded so a write only joins
+  strings. Instances with the same `storageKey` share one store. An existing
+  value under `storageKey` is migrated into the file once and removed from
+  `shared_preferences`. The web keeps `shared_preferences` as backing.
+  Adds the `path_provider` dependency.
+- **iOS: first-run migration off the launch path.** The done flag is still
+  checked first; the one-time `dictionaryRepresentation()` scan now runs on a
+  background queue instead of inside plugin registration.
+
 ## 2.9.0
 
 ### Added

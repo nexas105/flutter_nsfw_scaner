@@ -1,9 +1,10 @@
 import 'dart:async';
-import 'dart:convert' show jsonDecode, jsonEncode;
+import 'dart:convert' show LineSplitter, jsonDecode, jsonEncode;
 import 'dart:typed_data';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../io/io_compat.dart' show readSupportFile, writeSupportFile;
 import 'scan_result.dart';
 
 /// Result cache for the one-shot APIs (`scanFile`, `scanBytes`, `scanUrl`).
@@ -102,69 +103,162 @@ class InMemoryScanResultCache implements ScanResultCache {
   Future<void> clear() async => _entries.clear();
 }
 
-/// Persistent cache backed by `shared_preferences`: all entries as one JSON
-/// map under [storageKey], loaded lazily and written through on every
-/// change. Fine for a few thousand results; beyond that ship a database
-/// subclass.
+/// Persistent cache, survives restarts: a bounded LRU of [capacity] entries
+/// held in memory and written in the background (at most once per second,
+/// so a library-wide scan costs O(n) writes, not O(n²)) to
+/// `<app support>/nsfw_detect/<storageKey>.cache`.
+///
+/// The file is only read on first use, never at app launch. Where there is
+/// no filesystem (web) it falls back to `shared_preferences` under
+/// [storageKey]. A value an older plugin version left under [storageKey] in
+/// `shared_preferences` is migrated into the file once and then removed.
+///
+/// Instances with the same [storageKey] share one store, so creating a new
+/// instance per call is cheap and never loses pending writes. Writes still
+/// pending when the process is killed are lost (it is a cache).
 class SharedPreferencesScanResultCache implements ScanResultCache {
   SharedPreferencesScanResultCache({
     this.storageKey = 'nsfw_detect.scan_results',
     SharedPreferencesAsync? prefs,
+    this.capacity = 5000,
   }) : _prefs = prefs ?? SharedPreferencesAsync();
 
-  /// Key under which the encoded entries are stored.
+  /// Names the cache file (and the `shared_preferences` key on the web).
   final String storageKey;
+
+  /// Max entries; the least recently used are evicted beyond it.
+  final int capacity;
   final SharedPreferencesAsync _prefs;
-  Map<String, Map<String, dynamic>>? _cache;
-  Future<void>? _loading;
 
-  Future<Map<String, Map<String, dynamic>>> _load() async {
-    if (_cache case final c?) return c;
-    await (_loading ??= () async {
-      final raw = await _prefs.getString(storageKey);
-      _cache = raw == null
-          ? {}
-          : (jsonDecode(raw) as Map<String, dynamic>)
-              .map((k, v) => MapEntry(k, v as Map<String, dynamic>));
-    }());
-    return _cache!;
-  }
+  static final _stores = <String, _PersistentStore>{};
 
-  Future<void> _flush() async {
-    final c = _cache!;
-    if (c.isEmpty) {
-      await _prefs.remove(storageKey);
-    } else {
-      await _prefs.setString(storageKey, jsonEncode(c));
-    }
+  Future<_PersistentStore> get _store async {
+    final s = _stores.putIfAbsent(
+      storageKey,
+      () => _PersistentStore(storageKey, _prefs, capacity),
+    );
+    await s.ready;
+    return s;
   }
 
   @override
   Future<ScanResult?> get(String key, String modelId) async {
-    final json = (await _load())[_entryKey(key, modelId)];
-    return json == null ? null : ScanResult.fromJson(json);
+    final e = (await _store).entries;
+    final k = _entryKey(key, modelId);
+    final raw = e.remove(k);
+    if (raw == null) return null;
+    e[k] = raw; // refresh recency (persisted with the next write)
+    return ScanResult.fromJson(jsonDecode(raw) as Map<String, dynamic>);
   }
 
   @override
   Future<void> put(String key, String modelId, ScanResult result) async {
-    (await _load())[_entryKey(key, modelId)] = result.toJson();
-    await _flush();
+    final s = await _store;
+    final k = _entryKey(key, modelId);
+    s.entries
+      ..remove(k)
+      ..[k] = jsonEncode(result.toJson());
+    s.evict();
+    s.changed();
   }
 
   @override
   Future<void> remove(String key, {String? modelId}) async {
-    final c = await _load();
+    final s = await _store;
     if (modelId != null) {
-      c.remove(_entryKey(key, modelId));
+      s.entries.remove(_entryKey(key, modelId));
     } else {
-      c.removeWhere((k, _) => k.endsWith('\u0000$key'));
+      s.entries.removeWhere((k, _) => k.endsWith('\u0000$key'));
     }
-    await _flush();
+    s.changed();
   }
 
   @override
   Future<void> clear() async {
-    (await _load()).clear();
-    await _flush();
+    final s = await _store;
+    s.entries.clear();
+    s.changed();
+  }
+}
+
+/// Backing store of [SharedPreferencesScanResultCache]. Entries stay encoded
+/// (one JSON string per result), so a write only joins strings. On disk:
+/// one `<json-encoded key>\t<result json>` line per entry, oldest first.
+class _PersistentStore {
+  _PersistentStore(this.storageKey, this.prefs, this.capacity);
+
+  final String storageKey;
+  final SharedPreferencesAsync prefs;
+  final int capacity;
+  final entries = <String, String>{}; // insertion-ordered → LRU
+  bool _useFile = true;
+  Timer? _timer;
+  Future<void> _writing = Future.value();
+
+  // Corrupt or unreadable data just means an empty (or partial) cache.
+  late final Future<void> ready = _load().catchError((Object _) {});
+
+  String get _fileName =>
+      '${storageKey.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')}.cache';
+
+  Future<void> _load() async {
+    String? raw;
+    try {
+      raw = await readSupportFile(_fileName);
+    } catch (_) {
+      _useFile = false; // no filesystem (web, unit tests) → prefs
+    }
+    if (raw != null) {
+      _decode(raw);
+      return;
+    }
+    raw = await prefs.getString(storageKey);
+    if (raw == null) return;
+    _decode(raw);
+    if (_useFile) {
+      // One-time migration out of UserDefaults / SharedPreferences.
+      await writeSupportFile(_fileName, _encode());
+      await prefs.remove(storageKey);
+    }
+  }
+
+  void _decode(String raw) {
+    if (raw.startsWith('{')) {
+      // Legacy (≤ 2.9.0): a single JSON map.
+      (jsonDecode(raw) as Map<String, dynamic>)
+          .forEach((k, v) => entries[k] = jsonEncode(v));
+    } else {
+      for (final line in const LineSplitter().convert(raw)) {
+        final tab = line.indexOf('\t');
+        if (tab > 0) {
+          entries[jsonDecode(line.substring(0, tab)) as String] =
+              line.substring(tab + 1);
+        }
+      }
+    }
+    evict();
+  }
+
+  String _encode() =>
+      entries.entries.map((e) => '${jsonEncode(e.key)}\t${e.value}').join('\n');
+
+  void evict() {
+    while (entries.length > capacity) {
+      entries.remove(entries.keys.first);
+    }
+  }
+
+  /// Schedules a write; changes within the next second share it.
+  void changed() => _timer ??= Timer(const Duration(seconds: 1), _flush);
+
+  void _flush() {
+    _timer = null;
+    final data = entries.isEmpty ? null : _encode();
+    _writing = _writing.then((_) {
+      if (_useFile) return writeSupportFile(_fileName, data);
+      return data == null
+          ? prefs.remove(storageKey)
+          : prefs.setString(storageKey, data);
+    }).catchError((Object _) {});
   }
 }

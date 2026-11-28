@@ -105,11 +105,16 @@ import Photos
     private static func runMigrations() {
         let migrationKey = "nsfw_plugin_migration_version"
         let targetVersion = 1
+        // Done-flag first: one integer read on the launch path. The body
+        // (full `dictionaryRepresentation()` scan + file deletes) runs once,
+        // off the main thread — it must not block didFinishLaunching.
         let completed = UserDefaults.standard.integer(forKey: migrationKey)
         guard completed < targetVersion else { return }
 
-        migrateV1RemoveNudeNet()
-        UserDefaults.standard.set(targetVersion, forKey: migrationKey)
+        DispatchQueue.global(qos: .utility).async {
+            migrateV1RemoveNudeNet()
+            UserDefaults.standard.set(targetVersion, forKey: migrationKey)
+        }
     }
 
     private static func migrateV1RemoveNudeNet() {

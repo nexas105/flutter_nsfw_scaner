@@ -165,7 +165,7 @@ await for (final r in session.results) {
 ### Don't scan the same content twice
 
 ```dart
-// Once at startup — results survive restarts.
+// Once at startup — results survive restarts (bounded LRU, 5000 entries).
 NsfwDetector.instance.useResultCache(SharedPreferencesScanResultCache());
 
 await NsfwDetector.instance.scanFile(path);       // runs inference

@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'nsfw_detect'
-  s.version          = '2.9.0'
+  s.version          = '2.9.1'
   s.summary          = 'On-device NSFW/nudity detection for iOS and Android.'
   s.description      = <<-DESC
     Flutter plugin for fast, accurate, on-device NSFW/nudity detection.

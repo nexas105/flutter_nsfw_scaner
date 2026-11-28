@@ -1,5 +1,6 @@
 import Foundation
 import os
+import UIKit
 
 typealias MLEngineFactory          = (ModelDescriptorNative) -> MLEngine
 typealias MLDetectorEngineFactory  = (ModelDescriptorNative) -> MLDetectorEngine
@@ -13,11 +14,31 @@ enum ModelKind: String {
 }
 
 /// Singleton registry of all available ML models.
-/// Models are lazily loaded and cached until explicitly unloaded.
+/// Models are lazily loaded and cached. The cache lets go of its engines
+/// `idleTimeout` after the last access and on a memory warning. Letting go
+/// never calls `unload()`: a scan still holding an engine keeps it alive,
+/// and it is freed (ARC) once that scan drops it. Until then it stays
+/// reachable through `parked` (weak), so a re-request reuses it instead of
+/// loading a second copy.
 final class ModelRegistry {
 
     static let shared = ModelRegistry()
-    private init() { registerBuiltins() }
+    private init() {
+        registerBuiltins()
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.releaseCachedEngines() }
+    }
+
+    private struct WeakEngine { weak var engine: AnyObject? }
+
+    /// How long a loaded model may sit unused before the cache drops it.
+    private let idleTimeout: TimeInterval = 60
+    private var lastAccess = Date.distantPast
+    private var idleCheckPending = false
+    private var parked: [String: WeakEngine] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private var descriptors: [String: ModelDescriptorNative] = [:]
     private var factories:   [String: MLEngineFactory]       = [:]
@@ -81,6 +102,10 @@ final class ModelRegistry {
     func engine(for id: String, computeUnits: ComputeUnitsPreference) async throws -> MLEngine {
         // 1) Hit the cache, or evict on compute-units mismatch.
         let cachedHit = lock.withLock { () -> MLEngine? in
+            touch()
+            if loaded[id] == nil, let p = parked.removeValue(forKey: id)?.engine as? MLEngine {
+                loaded[id] = p
+            }
             guard let cached = loaded[id] else { return nil }
             if cached.loadedComputeUnits == computeUnits { return cached }
             loaded.removeValue(forKey: id)
@@ -112,7 +137,7 @@ final class ModelRegistry {
         try await engine.load()
 
         // 5) Publish.
-        lock.withLock { loaded[id] = engine }
+        lock.withLock { loaded[id] = engine; touch() }
         return engine
     }
 
@@ -129,6 +154,11 @@ final class ModelRegistry {
     /// to instantiate for an undownloaded model.
     func detectorEngine(for id: String, computeUnits: ComputeUnitsPreference = .all) async throws -> MLDetectorEngine {
         let cachedHit = lock.withLock { () -> MLDetectorEngine? in
+            touch()
+            if loadedDetectors[id] == nil,
+               let p = parked.removeValue(forKey: id)?.engine as? MLDetectorEngine {
+                loadedDetectors[id] = p
+            }
             guard let cached = loadedDetectors[id] else { return nil }
             if cached.loadedComputeUnits == computeUnits { return cached }
             loadedDetectors.removeValue(forKey: id)
@@ -151,7 +181,7 @@ final class ModelRegistry {
         engine.setPreferredComputeUnits(computeUnits)
         try await engine.load()
 
-        lock.withLock { loadedDetectors[id] = engine }
+        lock.withLock { loadedDetectors[id] = engine; touch() }
         return engine
     }
 
@@ -173,6 +203,7 @@ final class ModelRegistry {
             let d = Array(loadedDetectors.values)
             loaded.removeAll()
             loadedDetectors.removeAll()
+            parked.removeAll()
             return (c, d)
         }
         classifiers.forEach { $0.unload() }
@@ -181,11 +212,60 @@ final class ModelRegistry {
 
     /// Unload a specific model to free memory (e.g. before loading a different one)
     func unload(_ id: String) {
-        let (cls, det) = lock.withLock {
-            (loaded.removeValue(forKey: id), loadedDetectors.removeValue(forKey: id))
+        let (cls, det) = lock.withLock { () -> (MLEngine?, MLDetectorEngine?) in
+            parked.removeValue(forKey: id)
+            return (loaded.removeValue(forKey: id), loadedDetectors.removeValue(forKey: id))
         }
         cls?.unload()
         det?.unload()
+    }
+
+    // MARK: - Idle / memory-pressure release
+
+    /// Records an access and makes sure an idle check is scheduled.
+    /// Call with `lock` held.
+    private func touch() {
+        lastAccess = Date()
+        guard !idleCheckPending else { return }
+        idleCheckPending = true
+        scheduleIdleCheck(after: idleTimeout)
+    }
+
+    private func scheduleIdleCheck(after delay: TimeInterval) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.idleCheck()
+        }
+    }
+
+    private func idleCheck() {
+        let remaining: TimeInterval? = lock.withLock {
+            let left = idleTimeout - Date().timeIntervalSince(lastAccess)
+            if left > 0 { return left }
+            idleCheckPending = false
+            return nil
+        }
+        if let left = remaining {
+            scheduleIdleCheck(after: left)
+        } else {
+            releaseCachedEngines()
+        }
+    }
+
+    /// Drops the cache's strong references (memory warning / idle). Engines a
+    /// running scan still holds stay alive and are reused via `parked`.
+    private func releaseCachedEngines() {
+        // Returned out of the lock so unused engines deallocate after it is
+        // released, at the end of this function.
+        let released: [AnyObject] = lock.withLock {
+            parked = parked.filter { $0.value.engine != nil }
+            var out: [AnyObject] = []
+            for (id, e) in loaded          { parked[id] = WeakEngine(engine: e); out.append(e) }
+            for (id, e) in loadedDetectors { parked[id] = WeakEngine(engine: e); out.append(e) }
+            loaded.removeAll()
+            loadedDetectors.removeAll()
+            return out
+        }
+        withExtendedLifetime(released) {}
     }
 
     // MARK: - Built-in models

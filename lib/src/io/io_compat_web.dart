@@ -66,10 +66,8 @@ Future<Uint8List> httpGetBytes(
     headers.forEach(jsHeaders.append);
     init.headers = jsHeaders;
   }
-  final response = await web.window
-      .fetch(url.toString().toJS, init)
-      .toDart
-      .timeout(timeout);
+  final response =
+      await web.window.fetch(url.toString().toJS, init).toDart.timeout(timeout);
   if (!response.ok) {
     throw HttpException('HTTP ${response.status} fetching $url', uri: url);
   }
@@ -91,3 +89,11 @@ ImageProvider fileImageProvider(String path) => throw UnsupportedError(
       'Use the default NsfwResultRedactor constructor with an Image.network '
       'child (e.g. a blob URL).',
     );
+
+/// No filesystem on the web — callers fall back to `SharedPreferences`.
+Future<String?> readSupportFile(String name) =>
+    throw UnsupportedError('No support directory on the web');
+
+/// No filesystem on the web — callers fall back to `SharedPreferences`.
+Future<void> writeSupportFile(String name, String? data) =>
+    throw UnsupportedError('No support directory on the web');
