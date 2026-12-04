@@ -95,7 +95,8 @@ class ModelRegistry private constructor(appContext: Context) {
         mutex.withLock {
             val cached = loaded[id]
             if (cached != null) {
-                if (cached.loadedDelegate == delegate) return cached
+                // null = CPU; sonst wirft jeder Aufruf die laufende Engine weg.
+                if ((cached.loadedDelegate ?: "cpu") == (delegate ?: "cpu")) return cached
                 // Mismatch — drop and rebuild.
                 loaded.remove(id)
                 cached.unload()
@@ -137,7 +138,8 @@ class ModelRegistry private constructor(appContext: Context) {
         mutex.withLock {
             val cached = loadedDetectors[id]
             if (cached != null) {
-                if (cached.loadedDelegate == delegate) return cached
+                // null = CPU; sonst wirft jeder Aufruf die laufende Engine weg.
+                if ((cached.loadedDelegate ?: "cpu") == (delegate ?: "cpu")) return cached
                 loadedDetectors.remove(id)
                 cached.unload()
             }

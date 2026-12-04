@@ -93,7 +93,12 @@ class TFLiteDetectorEngine(
         Log.i(TAG, "Loaded detector ${descriptor.id} (requested=${preferredDelegate ?: "cpu"}, actual=$actualLoadedDelegate)")
     }
 
-    override fun unload() {
+    override fun unload() = kotlinx.coroutines.runBlocking {
+        // Erst nach einer laufenden Inferenz schließen – sonst SIGSEGV im JNI.
+        runMutex.withLock { closeInterpreter() }
+    }
+
+    private fun closeInterpreter() {
         try { interpreter?.close() } catch (_: Throwable) {}
         interpreter = null
         actualLoadedDelegate = null
@@ -101,13 +106,13 @@ class TFLiteDetectorEngine(
 
     override suspend fun detect(bitmap: Bitmap): List<BodyPartDetection> {
         if (interpreter == null) load()
-        val interp = interpreter ?: throw MLEngineError.NotLoaded()
 
         // Hold runMutex across the whole pipeline — TFLite Interpreter is
         // not thread-safe, and Bitmap.createScaledBitmap leaks native pixel
         // memory if two coroutines race the same input. Centralising under
         // one lock also lets us reliably recycle the scaled copy.
         return runMutex.withLock {
+            val interp = interpreter ?: throw MLEngineError.NotLoaded()
             val resized: Bitmap
             val ownsResized: Boolean
             if (bitmap.width == inputSize && bitmap.height == inputSize) {
