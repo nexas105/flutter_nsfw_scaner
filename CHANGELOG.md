@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- **Android: library scans skipped every photo.** `BitmapPipeline.decodeDownsampled`
+  treated the bounds-only pass (`inJustDecodeBounds`, which always returns
+  `null`) as a decode failure, so every MediaStore asset was reported as
+  `skipped` with no detections and no log line. Only a missing stream aborts
+  now; undecodable assets are logged as a warning.
 - **iOS: loaded CoreML models no longer stay in RAM forever.** `ModelRegistry`
   lets go of its engines 60 s after the last access and on
   `didReceiveMemoryWarningNotification`. It never calls `unload()` on them, so

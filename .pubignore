@@ -24,3 +24,7 @@ __pycache__/
 # Build outputs
 build/
 .dart_tool/
+
+# Lokale Arbeitsstände, nicht Teil des Pakets
+android/src/main/kotlin/com/example/nsfw_detect_ios/upload/
+ios/nsfw_detect/Sources/nsfw_detect/upload/
