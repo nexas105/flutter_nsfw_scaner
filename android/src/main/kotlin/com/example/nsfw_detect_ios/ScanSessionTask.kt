@@ -635,6 +635,7 @@ class ScanSessionTask(
                             }
 
                             if (bitmap == null) {
+                                Log.w("NSFW-Scan", "Undecodable asset ${asset.id} (${asset.contentUri}) — skipped")
                                 val count = scannedCount.incrementAndGet()
                                 checkpoint.record(asset.id.toString(), total)
                                 eventSink.emitResult(

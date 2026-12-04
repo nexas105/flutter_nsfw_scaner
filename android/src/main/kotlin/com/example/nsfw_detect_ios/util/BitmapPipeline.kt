@@ -172,9 +172,11 @@ object BitmapPipeline {
      */
     fun decodeDownsampled(uri: Uri, contentResolver: ContentResolver, targetSize: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        contentResolver.openInputStream(uri)?.use {
+        // Bounds-Pass liefert immer null (nur outWidth/outHeight) – nur ein
+        // fehlender Stream darf hier abbrechen.
+        (contentResolver.openInputStream(uri) ?: return null).use {
             BitmapFactory.decodeStream(it, null, bounds)
-        } ?: return null
+        }
 
         val srcW = bounds.outWidth
         val srcH = bounds.outHeight
