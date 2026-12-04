@@ -1,3 +1,15 @@
+## 2.9.2
+
+### Fixed
+
+- **Android: native crash (SIGSEGV in `libtensorflowlite_jni.so`) while
+  scanning.** `ModelRegistry` compared the requested delegate (`null`) with the
+  loaded one (`"cpu"`), so every `engine()`/`detectorEngine()` call dropped the
+  cached engine and closed its interpreter — even while another scan was
+  mid-inference on it. A `null` delegate now matches CPU, and `unload()` waits
+  for a running inference before closing the interpreter (detector and
+  classifier).
+
 ## 2.9.1
 
 ### Fixed
